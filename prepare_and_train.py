@@ -9,6 +9,7 @@
 """
 import argparse
 import math
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -71,9 +72,12 @@ def list_files(src):
     return list(dict.fromkeys(files))
 
 
-def prepare(sources, dst, top_db):
+def prepare(sources, dst, top_db, val_count=0):
     if dst.exists() and any(dst.iterdir()):
         sys.exit(f"Папка {dst} не пуста. Укажите другую или используйте --skip-prepare.")
+    val_dst = dst.with_name(dst.name + "_val")
+    if val_dst.exists() and any(val_dst.iterdir()):
+        sys.exit(f"Папка {val_dst} не пуста. Удалите её или задайте другой --dataset.")
     dst.mkdir(parents=True, exist_ok=True)
 
     files = []
@@ -81,6 +85,16 @@ def prepare(sources, dst, top_db):
         found = list_files(src)
         print(f"Датасет {n} ({src}): файлов {len(found)}")
         files += [(n, i, p) for i, p in enumerate(found)]
+
+    # Откладываем записи целиком и не больше 20% файлов; seed даёт то же деление
+    n_val = min(val_count, len(files) // 5)
+    order = list(range(len(files)))
+    random.Random(42).shuffle(order)
+    held_out, val_done = set(order[:n_val]), 0
+    if n_val:
+        val_dst.mkdir(parents=True, exist_ok=True)
+    elif val_count:
+        print("Файлов меньше 5: валидационная выборка не отложена")
 
     count, total = 0, 0.0
     for k, (n, i, path) in enumerate(files, 1):
@@ -91,14 +105,24 @@ def prepare(sources, dst, top_db):
         except Exception as err:
             print(f"Пропущен {path}: {err!r}")
             continue
-        for j, chunk in enumerate(split_audio(y, top_db)):
+        chunks = split_audio(y, top_db)
+        is_val = (k - 1) in held_out
+        if is_val:  # из длинной записи берём не больше 3 фрагментов
+            chunks = chunks[:3]
+        for j, chunk in enumerate(chunks):
             peak = np.max(np.abs(chunk))
             if peak < 0.01:  # практически тишина
                 continue
-            sf.write(dst / f"{n:02d}_{i:07d}_{j:04d}.wav", chunk / peak * 0.95, SR)
-            count += 1
-            total += len(chunk) / SR
+            out = val_dst if is_val else dst
+            sf.write(out / f"{n:02d}_{i:07d}_{j:04d}.wav", chunk / peak * 0.95, SR)
+            if is_val:
+                val_done += 1
+            else:
+                count += 1
+                total += len(chunk) / SR
     print(f"Файлов: {len(files)}, фрагментов: {count}, всего {total / 60:.1f} мин")
+    if n_val:
+        print(f"Отложено для валидации: файлов {n_val}, фрагментов {val_done} в {val_dst}")
 
 
 def main():
@@ -119,6 +143,12 @@ def main():
     ap.add_argument("--lr-scheduler", choices=["exponential", "cosine"],
                     default="exponential", help="только для V2")
     ap.add_argument("--warmup-steps", type=int, default=100, help="для cosine")
+    ap.add_argument("--max-keep", type=int, default=5, help="0 = все (V2)")
+    ap.add_argument("--val-dir", help="контрольные фразы (V2)")
+    ap.add_argument("--val-reference", help="референс для них (V2)")
+    ap.add_argument("--val-loss-dir", help="отложенные записи для val loss (V2)")
+    ap.add_argument("--val-count", type=int, default=30,
+                    help="сколько исходных файлов отложить для валидации, 0 = нисколько")
     ap.add_argument("--top-db", type=float, default=40, help="порог тишины")
     ap.add_argument("--skip-prepare", action="store_true")
     args = ap.parse_args()
@@ -129,7 +159,8 @@ def main():
         if not args.input or not all(p.exists() for p in args.input):
             sys.exit("Укажите существующие папки или CSV через --input.")
         globals()["SR"] = args.sr
-        prepare(args.input, args.dataset, args.top_db)
+        prepare(args.input, args.dataset, args.top_db,
+                0 if args.val_loss_dir else args.val_count)
         # отметка, что подготовка дошла до конца
         args.dataset.with_name(args.dataset.name + ".done").touch()
     if not any(args.dataset.glob("*.*")):
@@ -166,6 +197,17 @@ def main():
         if args.lr_scheduler == "cosine":
             cmd += ["--lr-scheduler", "cosine",
                     "--warmup-steps", str(args.warmup_steps)]
+    if args.version == "v2":
+        if args.max_keep != 5:
+            cmd += ["--max-keep", str(args.max_keep)]
+        if args.val_dir or args.val_reference:
+            cmd += ["--val-dir", str(args.val_dir),
+                    "--val-reference", str(args.val_reference)]
+    val_dst = args.dataset.with_name(args.dataset.name + "_val")
+    if not args.val_loss_dir and val_dst.is_dir() and any(val_dst.glob("*.wav")):
+        args.val_loss_dir = str(val_dst)
+    if args.version == "v2" and args.val_loss_dir:
+        cmd += ["--val-loss-dir", args.val_loss_dir]
     print(" ".join(cmd))
     subprocess.run(cmd, check=True)
 

@@ -2,6 +2,7 @@ import os
 import sys
 os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
 import torch
+import soundfile as sf
 import torch.multiprocessing as mp
 import random
 import librosa
@@ -18,7 +19,7 @@ import json
 import logging
 import accelerate
 from optimizers import build_optimizer
-from data.ft_dataset import build_ft_dataloader
+from data.ft_dataset import build_ft_dataloader, FT_Dataset, collate
 import hydra
 from omegaconf import DictConfig
 
@@ -46,11 +47,27 @@ class Trainer:
             log_every=10,
             lr_scheduler="exponential",
             warmup_steps=100,
+            max_keep=5,
+            val_dir=None,
+            val_reference=None,
+            val_loss_dir=None,
+            val_repeats=4,
         ):
         self.config_path = config_path
         self.lr = lr
         self.lr_scheduler = lr_scheduler
         self.warmup_steps = warmup_steps
+        self.max_keep = max_keep
+        self.val_reference = val_reference
+        self.val_files = []
+        if val_dir or val_reference:
+            exts = (".wav", ".flac", ".mp3", ".m4a", ".opus", ".ogg")
+            if not val_dir or not val_reference or not os.path.isfile(val_reference):
+                raise ValueError("Нужны оба параметра: --val-dir и --val-reference (файл)")
+            self.val_files = sorted(p for p in glob.glob(os.path.join(val_dir, "*"))
+                                    if p.lower().endswith(exts))
+            if not self.val_files:
+                raise ValueError("В --val-dir нет аудиофайлов: " + val_dir)
         self.step_limit, self.epoch_limit = steps, max_epochs
         self.mixed_precision = mixed_precision
 
@@ -98,6 +115,14 @@ class Trainer:
         self.save_interval = save_interval
         self.max_epochs = max_epochs
         self._init_logging()
+        self.data_dir, self.val_repeats = data_dir, max(val_repeats, 1)
+        self.best_val = float("inf")
+        history = os.path.join(self.log_dir, "val_metrics.csv")
+        if os.path.exists(history):
+            with open(history) as f:
+                self.best_val = min((float(r["val_loss"]) for r in csv.DictReader(f)),
+                                    default=self.best_val)
+        self._init_validation(val_loss_dir)
 
     def _init_dataloader(self, data_dir, batch_size, num_workers, spect_params, sr):
         self.spect_params = spect_params
@@ -156,33 +181,17 @@ class Trainer:
         self.optimizer = self.accelerator.prepare(self.optimizer)
         self.scheduler = self.accelerator.prepare(self.scheduler)
 
-    def _find_checkpoint(self, name_pattern, max_keep=1):
-        """Find checkpoint files in the specified directory"""
-        available_checkpoints = glob.glob(os.path.join(self.log_dir, name_pattern))
-        if len(available_checkpoints) > max_keep - 1:
-            # find the checkpoint that has the highest step number
-            latest_checkpoint = max(
-                available_checkpoints, key=lambda x: int(x.split("_")[-1].split(".")[0])
-            )
-            earliest_checkpoint = min(
-                available_checkpoints, key=lambda x: int(x.split("_")[-1].split(".")[0])
-            )
-            # delete the earliest checkpoint
-            if (
-                    earliest_checkpoint != latest_checkpoint
-                    and self.accelerator.is_main_process
-                    and len(available_checkpoints) > max_keep
-            ):
-                os.remove(earliest_checkpoint)
-                print(f"Removed {earliest_checkpoint}")
-            return latest_checkpoint
-        else:
+    def _find_checkpoint(self, name_pattern):
+        """Return the checkpoint with the highest step (never deletes anything)"""
+        found = glob.glob(os.path.join(self.log_dir, name_pattern))
+        if not found:
             return None
+        return max(found, key=lambda x: int(x.split("_")[-1].split(".")[0]))
 
     def _load_checkpoint(self, pretrained_cfm_ckpt_path, pretrained_ar_ckpt_path):
         """Load checkpoint if available"""
-        cfm_checkpoint_path = pretrained_cfm_ckpt_path or self._find_checkpoint("CFM_epoch_*_step_*.pth", max_keep=1)
-        ar_checkpoint_path = pretrained_ar_ckpt_path or self._find_checkpoint("AR_epoch_*_step_*.pth", max_keep=1)
+        cfm_checkpoint_path = pretrained_cfm_ckpt_path or self._find_checkpoint("CFM_epoch_*_step_*.pth")
+        ar_checkpoint_path = pretrained_ar_ckpt_path or self._find_checkpoint("AR_epoch_*_step_*.pth")
 
         with self.accelerator.main_process_first():
             if cfm_checkpoint_path:
@@ -200,7 +209,7 @@ class Trainer:
         ):
             if not enabled or pretrained:
                 continue
-            path = self._find_checkpoint(prefix + "_epoch_*_step_*.pth", max_keep=1)
+            path = self._find_checkpoint(prefix + "_epoch_*_step_*.pth")
             if path:
                 state = torch.load(path, map_location="cpu")
                 if state["iters"] > self.iters:
@@ -232,6 +241,9 @@ class Trainer:
 
     def train(self):
         """Main training loop"""
+        if self.iters == 0:
+            self._validate()
+            self._generate_samples()  # точка отсчёта до обучения
         for epoch in range(self.start_epoch, self.start_epoch + 1000):
             epoch_start_time = time.time()
 
@@ -355,6 +367,110 @@ class Trainer:
             self.writer.flush()
         self._sums, self._count, self._since = [0.0, 0.0, 0.0], 0, time.time()
 
+    def _init_validation(self, val_loss_dir):
+        """Held-out data for validation loss (batch of 1, fixed order)"""
+        self.val_data = None
+        if not val_loss_dir:
+            return
+        val_abs = os.path.abspath(val_loss_dir)
+        data_abs = os.path.abspath(self.data_dir)
+        if os.path.commonpath([val_abs, data_abs]) in (val_abs, data_abs):
+            raise ValueError("--val-loss-dir не должен пересекаться с --dataset-dir")
+        data = FT_Dataset(val_loss_dir, self.spect_params, self.sr)
+        # иначе загрузчик заменит неподходящий файл случайным
+        data.data = sorted(p for p in data.data if 1.0 <= librosa.get_duration(path=p) <= 30.0)
+        if not data.data:
+            raise ValueError("В --val-loss-dir нет записей длиной 1-30 с")
+        self.val_data = data
+
+    def _validate(self):
+        """Loss on held-out files with the same noise, t and prompt at every step"""
+        if self.val_data is None or not self.accelerator.is_main_process:
+            return
+        model = self.accelerator.unwrap_model(self.model)
+        device = self.accelerator.device
+        was_training = model.training
+        model.eval()
+        total_ar, total_cfm, n = 0.0, 0.0, 0
+        try:
+            with torch.no_grad(), torch.random.fork_rng(
+                    devices=[device] if device.type == "cuda" else []):
+                for idx in range(len(self.val_data)):
+                    waves, mels, wave_lens, mel_lens = collate([self.val_data[idx]])
+                    waves_16k = torchaudio.functional.resample(waves, self.sr, 16000)
+                    lens_16k = (wave_lens.float() * 16000 / self.sr).long()
+                    for r in range(self.val_repeats):
+                        torch.manual_seed(1000 * idx + r)
+                        with self.accelerator.autocast():
+                            loss_ar, loss_cfm = model(
+                                waves_16k.to(device), mels.to(device),
+                                lens_16k.to(device), mel_lens.to(device),
+                                forward_ar=self.train_ar, forward_cfm=self.train_cfm)
+                        total_ar += float(loss_ar)
+                        total_cfm += float(loss_cfm)
+                        n += 1
+            row = {"step": self.iters, "val_loss": (total_ar + total_cfm) / n,
+                   "val_loss_ar": total_ar / n, "val_loss_cfm": total_cfm / n}
+            best = "" if row["val_loss"] >= self.best_val else " (лучший)"
+            self.best_val = min(self.best_val, row["val_loss"])
+            self.logger.info("VAL step %d loss %.4f ar %.4f cfm %.4f%s" % (*row.values(), best))
+            path = os.path.join(self.log_dir, "val_metrics.csv")
+            new_file = not os.path.exists(path)
+            with open(path, "a", newline="") as f:
+                out = csv.DictWriter(f, fieldnames=list(row))
+                if new_file:
+                    out.writeheader()
+                out.writerow(row)
+            if self.writer:
+                for key in ("val_loss", "val_loss_ar", "val_loss_cfm"):
+                    self.writer.add_scalar("val/" + key, row[key], self.iters)
+                self.writer.flush()
+        except Exception:
+            self.logger.exception("Ошибка валидации, обучение продолжается")
+        finally:
+            if was_training:
+                self._set_train_mode()
+
+    def _generate_samples(self):
+        """Convert fixed validation phrases with the current weights"""
+        if not self.val_files or not self.accelerator.is_main_process:
+            return
+        model = self.accelerator.unwrap_model(self.model)
+        device = self.accelerator.device
+        dtype = torch.float16 if device.type == "cuda" else torch.float32
+        out_dir = os.path.join(self.log_dir, "samples", "step_%06d" % self.iters)
+        os.makedirs(out_dir, exist_ok=True)
+        was_training = model.training
+        model.eval()
+        ar = model.ar.model
+        saved = (ar.max_seq_len, ar.max_batch_size)
+        try:
+            # fork_rng: примеры не влияют на случайность обучения
+            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                if self.train_ar:
+                    model.setup_ar_caches(max_batch_size=1, max_seq_len=4096,
+                                          dtype=dtype, device=device)
+                for source in self.val_files:
+                    torch.manual_seed(1234)  # один и тот же шум на всех шагах
+                    audio = None
+                    for _, full in model.convert_voice_with_streaming(
+                            source, self.val_reference, diffusion_steps=30,
+                            convert_style=self.train_ar, device=device,
+                            dtype=dtype, stream_output=True):
+                        audio = full if full is not None else audio
+                    name = os.path.splitext(os.path.basename(source))[0] + ".wav"
+                    sf.write(os.path.join(out_dir, name), audio[1], audio[0])
+            self.logger.info("samples saved to " + out_dir)
+        except Exception:
+            self.logger.exception("Не удалось сгенерировать примеры, обучение продолжается")
+        finally:
+            # без сброса KV-кеш AR попал бы в обучающий проход
+            for layer in ar.layers:
+                layer.attention.kv_cache = None
+            ar.max_seq_len, ar.max_batch_size = saved
+            if was_training:
+                self._set_train_mode()
+
     def _save_checkpoint(self, epoch):
         """Save model checkpoint"""
         print('Saving checkpoint...')
@@ -372,7 +488,7 @@ class Trainer:
             print(f"Saved AR checkpoint to {save_path}")
 
             # Find all checkpoints and remove old ones
-            self._remove_old_checkpoints("AR_epoch_*_step_*.pth", max_keep=1)
+            self._remove_old_checkpoints("AR_epoch_*_step_*.pth", max_keep=self.max_keep)
         if self.train_cfm:
             state = {
                 'net': {
@@ -387,11 +503,14 @@ class Trainer:
             print(f"Saved CFM checkpoint to {save_path}")
 
             # Find all checkpoints and remove old ones
-            self._remove_old_checkpoints("CFM_epoch_*_step_*.pth", max_keep=1)
+            self._remove_old_checkpoints("CFM_epoch_*_step_*.pth", max_keep=self.max_keep)
+        self._validate()
+        self._generate_samples()
+
     def _remove_old_checkpoints(self, name_pattern, max_keep=1):
         """Remove old checkpoints"""
         checkpoints = glob.glob(os.path.join(self.log_dir, name_pattern))
-        if len(checkpoints) > max_keep:
+        if max_keep > 0 and len(checkpoints) > max_keep:
             # Sort by step
             checkpoints.sort(key=lambda x: int(x.split('_')[-1].split('.')[0]))
             # Remove all except last 1
@@ -416,6 +535,11 @@ def main(args):
         log_every=args.log_every,
         lr_scheduler=args.lr_scheduler,
         warmup_steps=args.warmup_steps,
+        max_keep=args.max_keep,
+        val_dir=args.val_dir,
+        val_reference=args.val_reference,
+        val_loss_dir=args.val_loss_dir,
+        val_repeats=args.val_repeats,
     )
     if trainer.accelerator.is_main_process:
         trainer.logger.info("args " + json.dumps(vars(args)))
@@ -434,6 +558,11 @@ if __name__ == '__main__':
     parser.add_argument('--save-every', type=int, default=500)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--log-every', type=int, default=10, help='Steps between log records')
+    parser.add_argument('--max-keep', type=int, default=5, help='Checkpoints to keep, 0 = all')
+    parser.add_argument('--val-dir', type=str, help='Folder with validation source phrases')
+    parser.add_argument('--val-reference', type=str, help='Reference voice file for validation')
+    parser.add_argument('--val-loss-dir', type=str, help='Held-out audio for validation loss')
+    parser.add_argument('--val-repeats', type=int, default=4, help='Noise/t samples per file')
     parser.add_argument('--lr-scheduler', choices=['exponential', 'cosine'], default='exponential')
     parser.add_argument('--warmup-steps', type=int, default=100, help='Warmup steps for cosine')
     parser.add_argument('--lr', type=float, default=2e-5, help='Learning rate')
