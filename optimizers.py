@@ -1,6 +1,7 @@
 #coding:utf-8
 import os, sys
 import os.path as osp
+import math
 import numpy as np
 import torch
 from torch import nn
@@ -104,6 +105,10 @@ class MinLRExponentialLR(torch.optim.lr_scheduler.ExponentialLR):
         lrs = super().get_lr()
         return [max(lr, self.min_lr) for lr in lrs]
 
+    def _get_closed_form_lr(self):
+        # step(iters) идёт этим путём, поэтому порог нужен и здесь
+        return [max(lr, self.min_lr) for lr in super()._get_closed_form_lr()]
+
 def build_single_optimizer(model, lr,):
     model_parameters = model.parameters()
     parameters_require_grad = filter(lambda p: p.requires_grad, model_parameters)
@@ -115,6 +120,19 @@ def build_single_optimizer(model, lr,):
         weight_decay=0.01,
     )
 
-    scheduler = MinLRExponentialLR(optim, gamma=0.999996, min_lr=1e-5)
+    scheduler = MinLRExponentialLR(optim, gamma=0.999996, min_lr=min(1e-5, lr / 2))
 
     return optim, scheduler
+
+def build_cosine_scheduler(optimizer, total_steps, warmup_steps, min_lr_ratio=0.1):
+    """Линейный warmup, затем cosine до min_lr_ratio * lr"""
+    warmup_steps = min(warmup_steps, max(total_steps - 1, 0))
+
+    def factor(step):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+        cosine = 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+        return min_lr_ratio + (1 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)

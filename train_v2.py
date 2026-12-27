@@ -13,6 +13,9 @@ import glob
 import time
 from tqdm import tqdm
 import shutil
+import csv
+import json
+import logging
 import accelerate
 from optimizers import build_optimizer
 from data.ft_dataset import build_ft_dataloader
@@ -39,8 +42,16 @@ class Trainer:
             train_cfm=True,
             train_ar=False,
             mixed_precision=None,
+            lr=2e-5,
+            log_every=10,
+            lr_scheduler="exponential",
+            warmup_steps=100,
         ):
         self.config_path = config_path
+        self.lr = lr
+        self.lr_scheduler = lr_scheduler
+        self.warmup_steps = warmup_steps
+        self.step_limit, self.epoch_limit = steps, max_epochs
         self.mixed_precision = mixed_precision
 
         # Load configuration
@@ -80,10 +91,13 @@ class Trainer:
         # Initialize training parameters
         self.iters = 0
         self.start_epoch = 0
-        self.log_interval = 10
+        self.log_interval = log_every
+        # FIX: продолжаем счётчики из своего чекпоинта, а не с нуля
+        self._restore_progress(pretrained_cfm_ckpt_path, pretrained_ar_ckpt_path)
         self.max_steps = steps
         self.save_interval = save_interval
         self.max_epochs = max_epochs
+        self._init_logging()
 
     def _init_dataloader(self, data_dir, batch_size, num_workers, spect_params, sr):
         self.spect_params = spect_params
@@ -133,8 +147,12 @@ class Trainer:
         from optimizers import build_single_optimizer
         self.optimizer, self.scheduler = build_single_optimizer(
             self.model,
-            lr=2e-5,
+            lr=self.lr,
         )
+        if self.lr_scheduler == "cosine":
+            from optimizers import build_cosine_scheduler
+            total = min(self.step_limit, self.epoch_limit * len(self.train_dataloader))
+            self.scheduler = build_cosine_scheduler(self.optimizer, total, self.warmup_steps)
         self.optimizer = self.accelerator.prepare(self.optimizer)
         self.scheduler = self.accelerator.prepare(self.scheduler)
 
@@ -174,6 +192,30 @@ class Trainer:
             self.model.load_checkpoints(cfm_checkpoint_path=cfm_checkpoint_path, ar_checkpoint_path=ar_checkpoint_path)
         self.model = self.accelerator.prepare(self.model)
 
+    def _restore_progress(self, pretrained_cfm_ckpt_path, pretrained_ar_ckpt_path):
+        """Restore step and epoch counters from checkpoints of this run"""
+        for enabled, prefix, pretrained in (
+                (self.train_cfm, "CFM", pretrained_cfm_ckpt_path),
+                (self.train_ar, "AR", pretrained_ar_ckpt_path),
+        ):
+            if not enabled or pretrained:
+                continue
+            path = self._find_checkpoint(prefix + "_epoch_*_step_*.pth", max_keep=1)
+            if path:
+                state = torch.load(path, map_location="cpu")
+                if state["iters"] > self.iters:
+                    self.iters = state["iters"]
+                    self.start_epoch = state["epoch"]
+                print(f"Resuming {prefix} from step {state['iters']}")
+
+    def _set_train_mode(self):
+        """Frozen modules must stay in eval mode (BatchNorm, dropout)"""
+        self.model.train()
+        model = self.accelerator.unwrap_model(self.model)
+        for name in ("content_extractor_wide", "content_extractor_narrow",
+                     "style_encoder", "vocoder"):
+            getattr(model, name).eval()
+
     def filter_state_dict_shapes(self, params, model):
         model_state_dict = model.state_dict()
         filtered_state_dict = {
@@ -198,7 +240,7 @@ class Trainer:
             except AttributeError:
                 pass
 
-            self.model.train()
+            self._set_train_mode()
 
             for i, batch in enumerate(tqdm(self.train_dataloader)):
                 # Process batch
@@ -257,15 +299,61 @@ class Trainer:
         # Increment iteration counter
         self.iters += 1
 
-    def _log_training_progress(self, epoch, i, loss, loss_ar, loss_cfm, grad_norm_g):
-        """Log training progress to tensorboard and wandb"""
-        if self.iters % self.log_interval == 0 and self.accelerator.is_main_process:
-            with torch.no_grad():
-                cur_lr = self.scheduler.get_last_lr()[0] if i != 0 else 0
+    def _init_logging(self):
+        """Console + train.log + metrics.csv + TensorBoard (if installed)"""
+        self.logger = logging.getLogger("train_v2." + self.log_dir)
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+        self.writer = None
+        self._sums, self._count, self._since = [0.0, 0.0, 0.0], 0, time.time()
+        if not self.accelerator.is_main_process:
+            return
+        fmt = logging.Formatter("%(asctime)s %(message)s")
+        for handler in (logging.StreamHandler(sys.stdout),
+                        logging.FileHandler(os.path.join(self.log_dir, "train.log"), encoding="utf-8")):
+            handler.setFormatter(fmt)
+            self.logger.addHandler(handler)
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            self.writer = SummaryWriter(os.path.join(self.log_dir, "tensorboard"), purge_step=self.iters or None)
+        except ImportError:
+            self.logger.info("tensorboard не установлен, пишу только train.log и metrics.csv")
 
-                # Log to console
-                print("Epoch %d, Iteration %d, Loss: %.4f, Loss AR: %.4f, Loss CFM: %.4f, Grad Norm: %.4f, LR: %.6f"
-                      % (epoch, i, loss.item(), loss_ar.item(), loss_cfm.item(), grad_norm_g, cur_lr))
+    def _log_training_progress(self, epoch, i, loss, loss_ar, loss_cfm, grad_norm_g):
+        """Average metrics over log_interval steps and write them out"""
+        for k, value in enumerate((loss, loss_ar, loss_cfm)):
+            self._sums[k] += value.item()
+        self._count += 1
+        if self.iters % self.log_interval != 0 or not self.accelerator.is_main_process:
+            return
+
+        row = {
+            "step": self.iters,
+            "epoch": epoch,
+            "loss": self._sums[0] / self._count,
+            "loss_ar": self._sums[1] / self._count,
+            "loss_cfm": self._sums[2] / self._count,
+            "grad_norm": float(grad_norm_g),
+            "lr": self.scheduler.get_last_lr()[0],
+            "sec_per_step": (time.time() - self._since) / self._count,
+        }
+        self.logger.info(
+            "epoch %(epoch)d step %(step)d loss %(loss).4f ar %(loss_ar).4f cfm %(loss_cfm).4f "
+            "grad %(grad_norm).3f lr %(lr).2e %(sec_per_step).2f s/step" % row)
+
+        path = os.path.join(self.log_dir, "metrics.csv")
+        new_file = not os.path.exists(path)
+        with open(path, "a", newline="") as f:
+            out = csv.DictWriter(f, fieldnames=list(row))
+            if new_file:
+                out.writeheader()
+            out.writerow(row)
+        if self.writer:
+            for key, value in row.items():
+                if key not in ("step", "epoch"):
+                    self.writer.add_scalar("train/" + key, value, self.iters)
+            self.writer.flush()
+        self._sums, self._count, self._since = [0.0, 0.0, 0.0], 0, time.time()
 
     def _save_checkpoint(self, epoch):
         """Save model checkpoint"""
@@ -324,7 +412,13 @@ def main(args):
         num_workers=args.num_workers,
         train_cfm=args.train_cfm,
         train_ar=args.train_ar,
+        lr=args.lr,
+        log_every=args.log_every,
+        lr_scheduler=args.lr_scheduler,
+        warmup_steps=args.warmup_steps,
     )
+    if trainer.accelerator.is_main_process:
+        trainer.logger.info("args " + json.dumps(vars(args)))
     trainer.train()
     
 if __name__ == '__main__':
@@ -339,6 +433,10 @@ if __name__ == '__main__':
     parser.add_argument('--max-epochs', type=int, default=1000)
     parser.add_argument('--save-every', type=int, default=500)
     parser.add_argument('--num-workers', type=int, default=0)
+    parser.add_argument('--log-every', type=int, default=10, help='Steps between log records')
+    parser.add_argument('--lr-scheduler', choices=['exponential', 'cosine'], default='exponential')
+    parser.add_argument('--warmup-steps', type=int, default=100, help='Warmup steps for cosine')
+    parser.add_argument('--lr', type=float, default=2e-5, help='Learning rate')
     parser.add_argument('--train-cfm', action='store_true', help='Train CFM model')
     parser.add_argument('--train-ar', action='store_true', help='Train AR model')
     args = parser.parse_args()
