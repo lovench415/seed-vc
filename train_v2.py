@@ -1,6 +1,7 @@
 import os
 import sys
 os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
+import numpy as np
 import torch
 import soundfile as sf
 import torch.multiprocessing as mp
@@ -459,7 +460,7 @@ class Trainer:
                             dtype=dtype, stream_output=True):
                         audio = full if full is not None else audio
                     name = os.path.splitext(os.path.basename(source))[0] + ".wav"
-                    sf.write(os.path.join(out_dir, name), audio[1], audio[0])
+                    sf.write(os.path.join(out_dir, name), np.asarray(audio[1], dtype=np.float32), audio[0])
             self.logger.info("samples saved to " + out_dir)
         except Exception:
             self.logger.exception("Не удалось сгенерировать примеры, обучение продолжается")
