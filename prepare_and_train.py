@@ -4,7 +4,7 @@
 Запускать из корня репозитория seed-vc:
     python prepare_and_train.py --input ./ds1 ./ds2 --run-name my_voice
 
-Каждый --input: папка с аудио или папка/файл с metadata.csv (имя|текст).
+Каждый --input: папка с аудио или папка/файл с metadata.csv (имя|текст или имя|текст|диктор).
 Текст для Seed-VC не нужен, из CSV берутся только имена файлов.
 """
 import argparse
@@ -20,7 +20,7 @@ import soundfile as sf
 
 EXTS = {".wav", ".flac", ".mp3", ".m4a", ".opus", ".ogg"}
 SR = 22050  # для 44k-конфига укажите --sr 44100
-MIN_SEC, MAX_SEC = 1.0, 30.0  # Seed-VC принимает 1–30 с
+MIN_SEC, MAX_SEC = 1.0, 20.0  # Seed-VC принимает 1–30 с
 
 
 def split_audio(y, top_db):
@@ -42,12 +42,12 @@ def split_audio(y, top_db):
 
 
 def list_files(src):
-    """Аудиофайлы одного датасета: по metadata.csv, если он есть."""
+    """Пары (аудиофайл, диктор) одного датасета; диктор None, если неизвестен."""
     meta = src if src.is_file() else src / "metadata.csv"
     root = meta.parent if src.is_file() else src
     found = sorted(p for p in root.rglob("*") if p.suffix.lower() in EXTS)
     if not meta.is_file():
-        return found
+        return [(p, None) for p in found]
 
     index = {}
     for p in found:
@@ -57,7 +57,9 @@ def list_files(src):
 
     files, missing, ambiguous = [], 0, 0
     for line in meta.read_text(encoding="utf-8-sig").splitlines():
-        name = line.split("|", 1)[0].strip()
+        cols = line.split("|")
+        name = cols[0].strip()
+        speaker = cols[2].strip() if len(cols) > 2 else None
         if not name:
             continue
         name = Path(name).name
@@ -66,13 +68,34 @@ def list_files(src):
         elif index[name] is None:
             ambiguous += 1
         else:
-            files.append(index[name])
+            files.append((index[name], speaker or None))
     if missing or ambiguous:
         print(f"{meta}: не найдено {missing}, неоднозначных имён {ambiguous}")
-    return list(dict.fromkeys(files))
+    return list(dict(files).items())
 
 
-def prepare(sources, dst, top_db, val_count=0):
+def limit_per_speaker(files, limit):
+    """Оставляет не больше limit случайных файлов на диктора (по всем датасетам)."""
+    order = list(range(len(files)))
+    random.Random(42).shuffle(order)
+    taken, keep, unknown = {}, [], 0
+    for k in order:
+        speaker = files[k][3]
+        if speaker is None:
+            unknown += 1
+        elif taken.get(speaker, 0) >= limit:
+            continue
+        else:
+            taken[speaker] = taken.get(speaker, 0) + 1
+        keep.append(k)
+    print(f"Лимит {limit} на диктора: дикторов {len(taken)}, "
+          f"файлов {len(keep)} из {len(files)}")
+    if unknown:
+        print(f"Без метки диктора (лимит не применён): {unknown}")
+    return [files[k] for k in sorted(keep)]
+
+
+def prepare(sources, dst, top_db, val_count=0, max_per_speaker=0):
     if dst.exists() and any(dst.iterdir()):
         sys.exit(f"Папка {dst} не пуста. Укажите другую или используйте --skip-prepare.")
     val_dst = dst.with_name(dst.name + "_val")
@@ -84,7 +107,9 @@ def prepare(sources, dst, top_db, val_count=0):
     for n, src in enumerate(sources):
         found = list_files(src)
         print(f"Датасет {n} ({src}): файлов {len(found)}")
-        files += [(n, i, p) for i, p in enumerate(found)]
+        files += [(n, i, p, spk) for i, (p, spk) in enumerate(found)]
+    if max_per_speaker > 0:
+        files = limit_per_speaker(files, max_per_speaker)
 
     # Откладываем записи целиком и не больше 20% файлов; seed даёт то же деление
     n_val = min(val_count, len(files) // 5)
@@ -97,7 +122,7 @@ def prepare(sources, dst, top_db, val_count=0):
         print("Файлов меньше 5: валидационная выборка не отложена")
 
     count, total = 0, 0.0
-    for k, (n, i, path) in enumerate(files, 1):
+    for k, (n, i, path, _) in enumerate(files, 1):
         if k % 1000 == 0:
             print(f"Обработано {k}/{len(files)}")
         try:
@@ -149,6 +174,8 @@ def main():
     ap.add_argument("--val-loss-dir", help="отложенные записи для val loss (V2)")
     ap.add_argument("--val-count", type=int, default=30,
                     help="сколько исходных файлов отложить для валидации, 0 = нисколько")
+    ap.add_argument("--max-per-speaker", type=int, default=0,
+                    help="максимум файлов на диктора, 0 = без ограничения")
     ap.add_argument("--top-db", type=float, default=40, help="порог тишины")
     ap.add_argument("--skip-prepare", action="store_true")
     args = ap.parse_args()
@@ -160,7 +187,8 @@ def main():
             sys.exit("Укажите существующие папки или CSV через --input.")
         globals()["SR"] = args.sr
         prepare(args.input, args.dataset, args.top_db,
-                0 if args.val_loss_dir else args.val_count)
+                0 if args.val_loss_dir else args.val_count,
+                args.max_per_speaker)
         # отметка, что подготовка дошла до конца
         args.dataset.with_name(args.dataset.name + ".done").touch()
     if not any(args.dataset.glob("*.*")):
