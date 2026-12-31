@@ -216,7 +216,7 @@ def main():
         "--max-steps", str(steps),
         "--max-epochs", str(args.epochs + 1),
         "--save-every", "500",
-        "--num-workers", "0",
+        "--num-workers", "6",
     ]
     if args.version == "v2":
         cmd.append(f"--train-{args.model}")
