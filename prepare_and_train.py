@@ -9,9 +9,12 @@
 """
 import argparse
 import math
+import os
 import random
 import subprocess
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import librosa
@@ -20,12 +23,12 @@ import soundfile as sf
 
 EXTS = {".wav", ".flac", ".mp3", ".m4a", ".opus", ".ogg"}
 SR = 22050  # для 44k-конфига укажите --sr 44100
-MIN_SEC, MAX_SEC = 1.0, 30.0  # Seed-VC принимает 1–30 с
+MIN_SEC, MAX_SEC = 1.0, 20.0  # Seed-VC принимает 1–30 с
 
 
-def split_audio(y, top_db):
+def split_audio(y, top_db, sr):
     """Режет по паузам и склеивает соседние куски до MAX_SEC."""
-    max_len, min_len = int(MAX_SEC * SR), int(MIN_SEC * SR)
+    max_len, min_len = int(MAX_SEC * sr), int(MIN_SEC * sr)
     parts = []
     for start, end in librosa.effects.split(y, top_db=top_db):
         # слишком длинный участок без пауз режем принудительно
@@ -34,7 +37,7 @@ def split_audio(y, top_db):
 
     merged = []
     for s, e in parts:
-        if merged and e - merged[-1][0] <= max_len and s - merged[-1][1] < SR:
+        if merged and e - merged[-1][0] <= max_len and s - merged[-1][1] < sr:
             merged[-1][1] = e
         else:
             merged.append([s, e])
@@ -95,7 +98,28 @@ def limit_per_speaker(files, limit):
     return [files[k] for k in sorted(keep)]
 
 
-def prepare(sources, dst, top_db, val_count=0, max_per_speaker=0):
+def process_file(job, sr, top_db):
+    """Декодирует, режет и сохраняет один файл."""
+    n, i, path, out, is_val = job
+    try:
+        y, _ = librosa.load(path, sr=sr, mono=True)
+    except Exception as err:
+        return is_val, 0, 0.0, f"Пропущен {path}: {err!r}"
+    chunks = split_audio(y, top_db, sr)
+    if is_val:  # из длинной записи берём не больше 3 фрагментов
+        chunks = chunks[:3]
+    saved, seconds = 0, 0.0
+    for j, chunk in enumerate(chunks):
+        peak = np.max(np.abs(chunk))
+        if peak < 0.01:  # практически тишина
+            continue
+        sf.write(out / f"{n:02d}_{i:07d}_{j:04d}.wav", chunk / peak * 0.95, sr)
+        saved += 1
+        seconds += len(chunk) / sr
+    return is_val, saved, seconds, None
+
+
+def prepare(sources, dst, top_db, val_count=0, max_per_speaker=0, sr=SR, workers=0):
     if dst.exists() and any(dst.iterdir()):
         sys.exit(f"Папка {dst} не пуста. Укажите другую или используйте --skip-prepare.")
     val_dst = dst.with_name(dst.name + "_val")
@@ -121,30 +145,27 @@ def prepare(sources, dst, top_db, val_count=0, max_per_speaker=0):
     elif val_count:
         print("Файлов меньше 5: валидационная выборка не отложена")
 
+    jobs = [(n, i, path, val_dst if k in held_out else dst, k in held_out)
+            for k, (n, i, path, _) in enumerate(files)]
+    work = partial(process_file, sr=sr, top_db=top_db)
+    workers = workers or os.cpu_count() or 1
+    print(f"Обработка в {workers} процессов")
+
     count, total = 0, 0.0
-    for k, (n, i, path, _) in enumerate(files, 1):
+    pool = ProcessPoolExecutor(workers) if workers > 1 else None
+    results = pool.map(work, jobs, chunksize=16) if pool else map(work, jobs)
+    for k, (is_val, saved, seconds, error) in enumerate(results, 1):
+        if error:
+            print(error)
+        if is_val:
+            val_done += saved
+        else:
+            count += saved
+            total += seconds
         if k % 1000 == 0:
             print(f"Обработано {k}/{len(files)}")
-        try:
-            y, _ = librosa.load(path, sr=SR, mono=True)
-        except Exception as err:
-            print(f"Пропущен {path}: {err!r}")
-            continue
-        chunks = split_audio(y, top_db)
-        is_val = (k - 1) in held_out
-        if is_val:  # из длинной записи берём не больше 3 фрагментов
-            chunks = chunks[:3]
-        for j, chunk in enumerate(chunks):
-            peak = np.max(np.abs(chunk))
-            if peak < 0.01:  # практически тишина
-                continue
-            out = val_dst if is_val else dst
-            sf.write(out / f"{n:02d}_{i:07d}_{j:04d}.wav", chunk / peak * 0.95, SR)
-            if is_val:
-                val_done += 1
-            else:
-                count += 1
-                total += len(chunk) / SR
+    if pool:
+        pool.shutdown()
     print(f"Файлов: {len(files)}, фрагментов: {count}, всего {total / 60:.1f} мин")
     if n_val:
         print(f"Отложено для валидации: файлов {n_val}, фрагментов {val_done} в {val_dst}")
@@ -176,6 +197,8 @@ def main():
                     help="сколько исходных файлов отложить для валидации, 0 = нисколько")
     ap.add_argument("--max-per-speaker", type=int, default=0,
                     help="максимум файлов на диктора, 0 = без ограничения")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="процессов для подготовки, 0 = по числу ядер")
     ap.add_argument("--top-db", type=float, default=40, help="порог тишины")
     ap.add_argument("--skip-prepare", action="store_true")
     args = ap.parse_args()
@@ -185,10 +208,9 @@ def main():
     if not args.skip_prepare:
         if not args.input or not all(p.exists() for p in args.input):
             sys.exit("Укажите существующие папки или CSV через --input.")
-        globals()["SR"] = args.sr
         prepare(args.input, args.dataset, args.top_db,
                 0 if args.val_loss_dir else args.val_count,
-                args.max_per_speaker)
+                args.max_per_speaker, args.sr, args.workers)
         # отметка, что подготовка дошла до конца
         args.dataset.with_name(args.dataset.name + ".done").touch()
     if not any(args.dataset.glob("*.*")):
@@ -216,7 +238,7 @@ def main():
         "--max-steps", str(steps),
         "--max-epochs", str(args.epochs + 1),
         "--save-every", "500",
-        "--num-workers", "6",
+        "--num-workers", "0",
     ]
     if args.version == "v2":
         cmd.append(f"--train-{args.model}")
