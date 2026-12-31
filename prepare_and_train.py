@@ -23,7 +23,7 @@ import soundfile as sf
 
 EXTS = {".wav", ".flac", ".mp3", ".m4a", ".opus", ".ogg"}
 SR = 22050  # для 44k-конфига укажите --sr 44100
-MIN_SEC, MAX_SEC = 1.0, 20.0  # Seed-VC принимает 1–30 с
+MIN_SEC, MAX_SEC = 1.0, 30.0  # Seed-VC принимает 1–30 с
 
 
 def split_audio(y, top_db, sr):
@@ -238,7 +238,7 @@ def main():
         "--max-steps", str(steps),
         "--max-epochs", str(args.epochs + 1),
         "--save-every", "500",
-        "--num-workers", "0",
+        "--num-workers", "6",
     ]
     if args.version == "v2":
         cmd.append(f"--train-{args.model}")
